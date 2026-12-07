@@ -104,12 +104,20 @@ internal static class Program
             throw new YahooDataException($"Yahoo returned no {interval} candles for {symbol}.");
         }
 
-        return ParseCandles(results[0]);
+        return ParseCandles(results[0], interval, DateTimeOffset.UtcNow);
     }
 
     /// <summary>Turns the timestamp and quote arrays in a Yahoo chart response into candles.</summary>
-    private static IReadOnlyList<Candle> ParseCandles(JsonElement result)
+    private static IReadOnlyList<Candle> ParseCandles(
+        JsonElement result,
+        string interval,
+        DateTimeOffset now)
     {
+        var regularSession = result.GetProperty("meta")
+            .GetProperty("currentTradingPeriod")
+            .GetProperty("regular");
+        var sessionStart = regularSession.GetProperty("start").GetInt64();
+        var sessionEnd = regularSession.GetProperty("end").GetInt64();
         var timestamps = result.GetProperty("timestamp");
         var quote = result.GetProperty("indicators").GetProperty("quote")[0];
         var opens = quote.GetProperty("open");
@@ -121,6 +129,12 @@ internal static class Program
 
         for (var index = 0; index < timestamps.GetArrayLength(); index++)
         {
+            var timestamp = timestamps[index].GetInt64();
+            if (!IsCandleClosed(timestamp, sessionStart, sessionEnd, interval, now.ToUnixTimeSeconds()))
+            {
+                continue;
+            }
+
             if (!TryReadNumber(opens[index], out var open)
                 || !TryReadNumber(highs[index], out var high)
                 || !TryReadNumber(lows[index], out var low)
@@ -130,8 +144,8 @@ internal static class Program
                 continue;
             }
 
-            var timestamp = DateTimeOffset.FromUnixTimeSeconds(timestamps[index].GetInt64());
-            candles.Add(new Candle(timestamp, open, high, low, close, volume));
+            candles.Add(new Candle(
+                DateTimeOffset.FromUnixTimeSeconds(timestamp), open, high, low, close, volume));
         }
 
         if (candles.Count == 0)
@@ -140,6 +154,30 @@ internal static class Program
         }
 
         return candles;
+    }
+
+    /// <summary>Excludes live bars until their trading-session bucket has ended.</summary>
+    internal static bool IsCandleClosed(
+        long timestamp,
+        long sessionStart,
+        long sessionEnd,
+        string interval,
+        long now)
+    {
+        if (timestamp > now)
+        {
+            return false;
+        }
+
+        if (timestamp < sessionStart || timestamp >= sessionEnd)
+        {
+            return true;
+        }
+
+        var candleEnd = interval == "1d"
+            ? sessionEnd
+            : Math.Min(sessionEnd, sessionStart + ((timestamp - sessionStart) / 3600 + 1) * 3600);
+        return now >= candleEnd;
     }
 
     /// <summary>Reads a JSON number that Yahoo may provide as either a number or a null value.</summary>
